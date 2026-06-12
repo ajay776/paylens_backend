@@ -2,7 +2,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.core.config import settings
-from app.routers import auth, import_, transactions, analytics, ai
+from app.routers import auth, import_, transactions, analytics, ai, splits
 
 app = FastAPI(
     title=settings.app_name,
@@ -33,6 +33,7 @@ app.include_router(import_.router)
 app.include_router(transactions.router)
 app.include_router(analytics.router)
 app.include_router(ai.router)
+app.include_router(splits.router)
 
 
 @app.get("/health")

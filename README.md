@@ -878,6 +878,336 @@ Month-over-month spend comparison.
 
 ---
 
+### SPLITS
+
+Splitwise-style group expense sharing. All amounts are **integers in rupees**.
+
+**Balance convention:** positive = that person owes you · negative = you owe them.
+
+---
+
+#### `POST /splits/members`
+
+Add a friend to the current user's contact list. Must be created before adding them to a group.
+
+**Auth required.**
+
+**Request body**
+```json
+{
+  "name": "Aman",
+  "avatar_char": "A",
+  "color_hex": "#F59E0B",
+  "phone": "+91 98801 23456"
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `name` | `string` | Yes | Friend's display name |
+| `avatar_char` | `string` | Yes | 1–2 character avatar (letter or emoji) |
+| `color_hex` | `string` | Yes | Hex colour, e.g. `#F59E0B` |
+| `phone` | `string` | No | Phone number |
+
+**Response `201`**
+```json
+{
+  "id": "uuid",
+  "name": "Aman",
+  "avatar_char": "A",
+  "color_hex": "#F59E0B",
+  "phone": "+91 98801 23456"
+}
+```
+
+---
+
+#### `GET /splits/friends`
+
+List all friends with their net balance across **all groups**.
+
+**Auth required.**
+
+**Response `200`**
+```json
+[
+  {
+    "id": "uuid",
+    "name": "Aman",
+    "avatar_char": "A",
+    "color_hex": "#F59E0B",
+    "phone": "+91 98801 23456",
+    "balance_with_me": -240
+  }
+]
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `balance_with_me` | `integer` | Positive = Aman owes you · Negative = you owe Aman |
+
+---
+
+#### `GET /splits/summary`
+
+Net balance totals for the home screen card.
+
+**Auth required.**
+
+**Response `200`**
+```json
+{
+  "net_balance": 1890,
+  "total_owed_to_me": 2340,
+  "total_i_owe": 450
+}
+```
+
+---
+
+#### `GET /splits/groups`
+
+List all groups with member roster, total spend, and the current user's net balance per group.
+
+**Auth required.**
+
+**Response `200`**
+```json
+[
+  {
+    "id": "uuid",
+    "name": "Goa Trip",
+    "emoji": "🏖️",
+    "color_hex": "#06B6D4",
+    "members": [
+      { "id": "uuid", "name": "Aman", "avatar_char": "A", "color_hex": "#F59E0B" }
+    ],
+    "my_balance": -450,
+    "total_spent": 23050
+  }
+]
+```
+
+---
+
+#### `POST /splits/groups`
+
+Create a new group. The current user is always auto-added as a member.
+
+**Auth required.**
+
+**Request body**
+```json
+{
+  "name": "Goa Trip",
+  "emoji": "🏖️",
+  "color_hex": "#06B6D4",
+  "member_ids": ["uuid-aman", "uuid-priya"]
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `name` | `string` | Yes | Group name |
+| `emoji` | `string` | No | Emoji icon. Default: `👥` |
+| `color_hex` | `string` | No | Hex colour. Default: `#6366F1` |
+| `member_ids` | `string[]` | No | Existing `SplitMember` UUIDs to add |
+
+**Response `201`**
+```json
+{ "id": "uuid", "name": "Goa Trip" }
+```
+
+**Errors**
+| Code | Reason |
+|------|--------|
+| `400` | Invalid UUID or member does not belong to current user |
+
+---
+
+#### `GET /splits/groups/{group_id}`
+
+Full group detail: member list, per-group balance, debt-simplification hint, and expense history.
+
+**Auth required.**
+
+**Response `200`**
+```json
+{
+  "id": "uuid",
+  "name": "Goa Trip",
+  "emoji": "🏖️",
+  "color_hex": "#06B6D4",
+  "members": [
+    { "id": "uuid", "name": "Aman", "avatar_char": "A", "color_hex": "#F59E0B" }
+  ],
+  "my_balance": -450,
+  "total_spent": 23050,
+  "simplify_hint": "Pay Aman ₹240 to clear most debts",
+  "expenses": [
+    {
+      "id": "uuid",
+      "description": "Beach shack dinner",
+      "amount": 3200,
+      "paid_by_id": "uuid-aman",
+      "paid_by_name": "Aman",
+      "date": "6 May",
+      "category": "food",
+      "split_among": ["Aman", "Priya", "you"]
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `simplify_hint` | `string \| null` | Single suggested transfer to simplify debts; `null` if fully settled |
+| `split_among` | `string[]` | Display names; current user shown as `"you"` |
+
+**Errors**
+| Code | Reason |
+|------|--------|
+| `400` | Malformed group UUID |
+| `404` | Group not found |
+
+---
+
+#### `POST /splits/expenses`
+
+Add an expense to a group. Cost is split **equally** among all members in `split_among`.
+
+> Include the payer in `split_among` if they share the cost too. Share = `amount ÷ len(split_among)` (integer division).
+
+**Auth required.**
+
+**Request body**
+```json
+{
+  "description": "Beach shack dinner",
+  "amount": 3200,
+  "paid_by_id": "uuid-aman",
+  "group_id": "uuid-goa",
+  "split_among": ["uuid-aman", "uuid-priya", "uuid-you"],
+  "category": "food",
+  "date": "2026-05-08"
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `description` | `string` | Yes | Expense label |
+| `amount` | `integer` | Yes | Rupees, must be > 0 |
+| `paid_by_id` | `string` | Yes | `SplitMember` UUID — must be in the group |
+| `group_id` | `string` | Yes | `SplitGroup` UUID |
+| `split_among` | `string[]` | Yes | `SplitMember` UUIDs — all must be in the group |
+| `category` | `string` | No | `food` · `travel` · `bills` · `shopping` · `recharge` · `transfer`. Default: `food` |
+| `date` | `string` | Yes | `YYYY-MM-DD` |
+
+**Response `201`**
+```json
+{ "id": "uuid" }
+```
+
+**Errors**
+| Code | Reason |
+|------|--------|
+| `400` | Invalid UUID, invalid category, or member not in group |
+| `404` | Group not found |
+
+---
+
+#### `POST /splits/settle`
+
+Record a payment from the **current user to a friend**, reducing the outstanding balance.
+
+**Auth required.**
+
+**Request body**
+```json
+{
+  "friend_id": "uuid-aman",
+  "amount": 1450,
+  "group_id": "uuid-goa"
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `friend_id` | `string` | Yes | `SplitMember` UUID of the friend being paid |
+| `amount` | `integer` | Yes | Rupees, must be > 0 |
+| `group_id` | `string` | No | Scope settlement to a specific group |
+
+**Response `201`**
+```json
+{ "id": "uuid" }
+```
+
+**Errors**
+| Code | Reason |
+|------|--------|
+| `404` | Friend or group not found |
+
+---
+
+#### `GET /splits/activity`
+
+Paginated activity feed — expenses and settlements merged, sorted newest first.
+
+**Auth required.**
+
+**Query parameters**
+
+| Parameter | Default | Max | Description |
+|-----------|---------|-----|-------------|
+| `page` | `1` | — | Page number |
+| `limit` | `20` | `100` | Items per page |
+
+**Response `200`**
+```json
+{
+  "items": [
+    {
+      "actor_id": "uuid",
+      "actor_name": "Priya",
+      "actor_avatar": "P",
+      "actor_color": "#EC4899",
+      "action": "added",
+      "amount": 3200,
+      "group_id": "uuid",
+      "group_name": "Goa Trip",
+      "timestamp": "2h ago",
+      "is_settle": false
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `action` | `string` | `"added"` for expenses · `"settled"` for settlements |
+| `timestamp` | `string` | Relative time: `"just now"` · `"5m ago"` · `"2h ago"` · `"3d ago"` |
+| `is_settle` | `bool` | `true` for settlement items |
+
+---
+
+#### `POST /splits/invite`
+
+Generate a shareable invite link valid for 7 days.
+
+**Auth required.**
+
+**Request body:** `{}` (empty)
+
+**Response `200`**
+```json
+{
+  "invite_url": "paylens.app/invite/abc123XY",
+  "expires_at": "2026-05-15T10:00:00+00:00"
+}
+```
+
+---
+
 ## Error Responses
 
 All errors follow the same envelope. Common HTTP status codes:
@@ -949,4 +1279,15 @@ GET    /analytics/top-merchants       Auth     — top 5 merchants with brand co
 GET    /analytics/spending-heatmap    Auth     — 84-value daily intensity grid
 
 POST   /ai/chat                       Auth     — AI assistant with intent detection
+
+GET    /splits/summary               Auth     — net balance totals (home card)
+GET    /splits/friends               Auth     — friends list with per-friend balance
+POST   /splits/members               Auth     — add a new friend contact
+GET    /splits/groups                Auth     — all groups with balances
+POST   /splits/groups                Auth     — create a group
+GET    /splits/groups/{id}           Auth     — group detail + expenses + simplify hint
+POST   /splits/expenses              Auth     — add expense with equal split
+POST   /splits/settle                Auth     — record a payment to a friend
+GET    /splits/activity              Auth     — paginated activity feed
+POST   /splits/invite                Auth     — generate 7-day invite link
 ```
