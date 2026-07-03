@@ -1,13 +1,13 @@
 """Batch merchant categorization via Groq (single API call)."""
 import json
 import logging
-from openai import OpenAI
+from openai import AsyncOpenAI
 from app.core.config import settings
 from app.models.transaction import CategoryEnum
 
 logger = logging.getLogger(__name__)
 
-_groq_client = OpenAI(
+_groq_client = AsyncOpenAI(
     api_key=settings.groq_api_key,
     base_url="https://api.groq.com/openai/v1",
 )
@@ -31,14 +31,14 @@ No explanations. Array length must exactly match input length.
 """
 
 
-def categorize_merchants(merchant_names: list[str]) -> list[str]:
+async def categorize_merchants(merchant_names: list[str]) -> list[str]:
     """Return a category string for each merchant name (batch Groq call)."""
     if not merchant_names:
         return []
 
     user_content = json.dumps(merchant_names)
     try:
-        response = _groq_client.chat.completions.create(
+        response = await _groq_client.chat.completions.create(
             model=settings.groq_model,
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT},

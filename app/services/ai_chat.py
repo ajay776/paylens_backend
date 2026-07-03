@@ -2,7 +2,7 @@
 import json
 import logging
 import re
-from openai import OpenAI
+from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from calendar import month_abbr
@@ -14,7 +14,7 @@ from app.schemas.ai import AiChatRequest, AiChatResponse
 
 logger = logging.getLogger(__name__)
 
-_groq_client = OpenAI(
+_groq_client = AsyncOpenAI(
     api_key=settings.groq_api_key,
     base_url="https://api.groq.com/openai/v1",
 )
@@ -45,11 +45,11 @@ def _extract_json_object(raw: str) -> dict:
     return json.loads(m.group(0) if m else raw)
 
 
-def _classify_intent(message: str) -> tuple[str, tuple[int, int] | None]:
+async def _classify_intent(message: str) -> tuple[str, tuple[int, int] | None]:
     """Return (intent, (year, month) | None). Falls back to ("text", None) on any error."""
     today = now_app().date()
     try:
-        response = _groq_client.chat.completions.create(
+        response = await _groq_client.chat.completions.create(
             model=settings.groq_model,
             messages=[
                 {"role": "system", "content": _CLASSIFY_PROMPT.format(today=today.isoformat())},
@@ -312,7 +312,7 @@ async def handle_chat(request: AiChatRequest, db: AsyncSession, user: User) -> A
     now = now_app()
 
     # 1. Classify intent + extract the month the user is asking about
-    kind, target = _classify_intent(request.message)
+    kind, target = await _classify_intent(request.message)
     year, month = target if target else (now.year, now.month)
 
     # 2. Build the structured payload from the DB first, so the reply can reference it
@@ -362,7 +362,7 @@ Never make up transaction data not present in the data above.
 
     # 3. Generate the reply with the payload in context
     try:
-        response = _groq_client.chat.completions.create(
+        response = await _groq_client.chat.completions.create(
             model=settings.groq_model,
             messages=messages,
             temperature=0.7,
