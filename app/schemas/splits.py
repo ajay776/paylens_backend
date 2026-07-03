@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -38,7 +38,8 @@ class ExpenseCreate(BaseModel):
 class SettleCreate(BaseModel):
     friend_id: str  # SplitMember UUID — the friend being settled with
     amount: int = Field(..., gt=0)
-    group_id: Optional[str] = None
+    group_id: str  # settlements are always scoped to a group so balances reconcile
+    direction: Literal["paying", "receiving"] = "paying"  # paying = I pay friend; receiving = friend pays me
 
 
 # ── Invite ────────────────────────────────────────────────────────────────────

@@ -170,35 +170,30 @@ async def _group_members(group_id: uuid.UUID, db: AsyncSession) -> list[SplitMem
     return list(result.scalars().all())
 
 
+def _split_shares(amount: int, n: int) -> list[int]:
+    """Equal split of `amount` into `n` integer shares that sum exactly to `amount`.
+
+    The first `amount % n` shares carry ₹1 extra.
+    """
+    base = amount // n
+    remainder = amount % n
+    return [base + 1 if i < remainder else base for i in range(n)]
+
+
 def _simplify_hint(balances: dict[str, tuple[str, int]]) -> str | None:
     """
     balances: { member_id: (member_name, net_balance_with_self) }
-    Returns a single human-readable hint for the biggest single transfer needed.
+    Returns a hint for the largest single outstanding debt in either direction.
     Positive balance = they owe self. Negative = self owes them.
     """
-    owes_self = [(name, bal) for name, bal in balances.values() if bal > 0]
-    self_owes = [(name, -bal) for name, bal in balances.values() if bal < 0]
-
-    if not owes_self and not self_owes:
+    outstanding = [(name, bal) for name, bal in balances.values() if bal != 0]
+    if not outstanding:
         return None
 
-    # Biggest debt either direction
-    best: tuple[str, str, int] | None = None
-    for debtor_name, debt in self_owes:
-        for creditor_name, credit in owes_self:
-            transfer = min(debt, credit)
-            if best is None or transfer > best[2]:
-                best = (debtor_name, creditor_name, transfer)
-
-    if best:
-        return f"Pay {best[0]} ₹{best[2]} to clear most debts"
-
-    if self_owes:
-        name, amt = max(self_owes, key=lambda x: x[1])
-        return f"Pay {name} ₹{amt} to settle up"
-
-    name, amt = max(owes_self, key=lambda x: x[1])
-    return f"Remind {name} to pay ₹{amt}"
+    name, bal = max(outstanding, key=lambda x: abs(x[1]))
+    if bal < 0:
+        return f"Pay {name} ₹{-bal} to settle up"
+    return f"Remind {name} to pay ₹{bal}"
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -437,7 +432,8 @@ async def add_expense(
     try:
         gid = uuid.UUID(payload.group_id)
         paid_by_id = uuid.UUID(payload.paid_by_id)
-        split_ids = [uuid.UUID(s) for s in payload.split_among]
+        # Dedupe while preserving order — duplicates would double-charge a member
+        split_ids = list(dict.fromkeys(uuid.UUID(s) for s in payload.split_among))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid UUID: {exc}")
 
@@ -481,11 +477,9 @@ async def add_expense(
     db.add(expense)
     await db.flush()
 
-    # Equal split: integer division, remainder absorbed silently
-    n = len(split_ids)
-    share = payload.amount // n
-
-    for mid in split_ids:
+    # Equal split; shares sum exactly to the amount (remainder spread over first members)
+    shares = _split_shares(payload.amount, len(split_ids))
+    for mid, share in zip(split_ids, shares):
         db.add(ExpenseSplit(expense_id=expense.id, member_id=mid, share_amount=share))
 
     await db.flush()
@@ -554,30 +548,26 @@ async def settle(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Record a settlement. Semantics: the current user pays `friend_id`.
-    Pass `group_id` to scope the settlement to a specific group.
+    Record a settlement within a group.
+    direction="paying": the current user pays `friend_id`.
+    direction="receiving": `friend_id` pays the current user.
     """
     self_member = await _get_or_create_self(current_user, db)
 
     try:
         friend_uuid = uuid.UUID(payload.friend_id)
+        group_uuid = uuid.UUID(payload.group_id)
     except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid friend_id")
+        raise HTTPException(status_code=400, detail="Invalid friend_id or group_id")
 
-    group_uuid: uuid.UUID | None = None
-    if payload.group_id:
-        try:
-            group_uuid = uuid.UUID(payload.group_id)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid group_id")
-        # Verify group ownership
-        g_result = await db.execute(
-            select(SplitGroup).where(
-                SplitGroup.id == group_uuid, SplitGroup.user_id == current_user.id
-            )
+    # Verify group ownership
+    g_result = await db.execute(
+        select(SplitGroup).where(
+            SplitGroup.id == group_uuid, SplitGroup.user_id == current_user.id
         )
-        if not g_result.scalar_one_or_none():
-            raise HTTPException(status_code=404, detail="Group not found")
+    )
+    if not g_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Group not found")
 
     # Verify friend belongs to this user
     f_result = await db.execute(
@@ -590,11 +580,26 @@ async def settle(
     if not f_result.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="Friend not found")
 
+    # Verify friend is a member of the group being settled
+    m_result = await db.execute(
+        select(GroupMembership).where(
+            GroupMembership.group_id == group_uuid,
+            GroupMembership.member_id == friend_uuid,
+        )
+    )
+    if not m_result.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Friend is not a member of this group")
+
+    if payload.direction == "paying":
+        from_id, to_id = self_member.id, friend_uuid
+    else:
+        from_id, to_id = friend_uuid, self_member.id
+
     settlement = SplitSettlement(
         group_id=group_uuid,
         user_id=current_user.id,
-        from_member_id=self_member.id,
-        to_member_id=friend_uuid,
+        from_member_id=from_id,
+        to_member_id=to_id,
         amount=payload.amount,
     )
     db.add(settlement)
