@@ -4,6 +4,7 @@ import io
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass, field
+from app.core.timeutil import APP_TZ
 
 
 @dataclass
@@ -15,6 +16,13 @@ class ParsedTransaction:
     is_sent: bool
     upi_ref: str | None
     raw_text: str
+
+
+@dataclass
+class ParseResult:
+    transactions: list[ParsedTransaction] = field(default_factory=list)
+    skipped_no_direction: int = 0  # blocks with date+amount but no Paid to/Sent to/Received from
+    deduped_in_file: int = 0  # blocks dropped as duplicate UPI refs within this PDF
 
 
 # ── Regex patterns ────────────────────────────────────────────────────────────
@@ -32,11 +40,18 @@ _TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\s*(AM|PM)?\b", re.IGNORECASE)
 # Amount: ₹1,234.56  or Rs. 1,234.56  or Rs 1234
 _AMOUNT_RE = re.compile(r"(?:₹|Rs\.?\s*)([0-9,]+(?:\.[0-9]{1,2})?)")
 
-# UPI reference number (12-digit numeric typical)
-_UPI_RE = re.compile(r"\b(\d{12})\b")
+# UPI reference number — prefer an explicitly labelled 12-digit ID; fall back to a
+# bare 12-digit number only when the block mentions UPI (bare \d{12} also matches
+# account numbers and order IDs, which caused false-duplicate drops)
+_UPI_LABELED_RE = re.compile(
+    r"UPI\s*(?:transaction\s+)?(?:ID|ref\w*)\s*[:#]?\s*(\d{12})", re.IGNORECASE
+)
+_UPI_BARE_RE = re.compile(r"\b(\d{12})\b")
+_UPI_HINT_RE = re.compile(r"\bUPI\b", re.IGNORECASE)
 
-# Direction keywords
-_SENT_RE = re.compile(r"\b(Paid to|Sent to|To)\b", re.IGNORECASE)
+# Direction keywords — a block MUST match one of these to count as a transaction
+# (bare "To" matched the "to" in statement-period date ranges and created phantom rows)
+_SENT_RE = re.compile(r"\b(Paid to|Sent to)\b", re.IGNORECASE)
 _RECV_RE = re.compile(r"\bReceived from\b", re.IGNORECASE)
 
 _MONTH_MAP = {
@@ -61,7 +76,7 @@ def _parse_date(text: str) -> datetime | None:
             elif tm.group(3) and tm.group(3).upper() == "AM" and hour == 12:
                 hour = 0
         try:
-            return datetime(year, month, day, hour, minute)
+            return datetime(year, month, day, hour, minute, tzinfo=APP_TZ)
         except ValueError:
             return None
 
@@ -69,7 +84,7 @@ def _parse_date(text: str) -> datetime | None:
     if m:
         day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
         try:
-            return datetime(year, month, day)
+            return datetime(year, month, day, tzinfo=APP_TZ)
         except ValueError:
             return None
     return None
@@ -98,7 +113,7 @@ def _extract_merchant(text: str) -> tuple[str, str]:
     cleaned = _DATE_DMY.sub("", cleaned)
     cleaned = _DATE_SLASH.sub("", cleaned)
     cleaned = _AMOUNT_RE.sub("", cleaned)
-    cleaned = _UPI_RE.sub("", cleaned)
+    cleaned = _UPI_BARE_RE.sub("", cleaned)
     cleaned = _TIME_RE.sub("", cleaned)
     # Remove common noise tokens
     cleaned = re.sub(r"\b(UPI|IMPS|NEFT|Debit|Credit|A/c|AC)\b", "", cleaned, flags=re.IGNORECASE)
@@ -111,13 +126,22 @@ def _extract_merchant(text: str) -> tuple[str, str]:
     return merchant_name, merchant_sub
 
 
-def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
+def _extract_upi_ref(text: str) -> str | None:
+    m = _UPI_LABELED_RE.search(text)
+    if m:
+        return m.group(1)
+    if _UPI_HINT_RE.search(text):
+        m = _UPI_BARE_RE.search(text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def parse_pdf(pdf_bytes: bytes) -> ParseResult:
     """Extract transactions from a Google Pay PDF statement."""
     import pypdfium2 as pdfium
 
-    transactions: list[ParsedTransaction] = []
     full_text = ""
-
     pdf = pdfium.PdfDocument(pdf_bytes)
     try:
         for page in pdf:
@@ -126,6 +150,13 @@ def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
             textpage.close()
     finally:
         pdf.close()
+
+    return parse_statement_text(full_text)
+
+
+def parse_statement_text(full_text: str) -> ParseResult:
+    """Parse extracted statement text into transactions (separated for testability)."""
+    result = ParseResult()
 
     # Split into logical blocks — each transaction starts with a date line.
     lines = full_text.splitlines()
@@ -156,24 +187,30 @@ def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
         if not amount:
             continue
 
-        is_sent = True  # default: outflow
-        if _SENT_RE.search(combined):
-            is_sent = True
-        elif _RECV_RE.search(combined):
+        # Require an explicit direction keyword — blocks without one are
+        # statement headers/summaries, not transactions.
+        # "Received from" wins: received blocks also carry a "Paid to <bank>"
+        # metadata line naming the credited account.
+        if _RECV_RE.search(combined):
             is_sent = False
+        elif _SENT_RE.search(combined):
+            is_sent = True
+        else:
+            result.skipped_no_direction += 1
+            continue
 
-        upi_match = _UPI_RE.search(combined)
-        upi_ref = upi_match.group(1) if upi_match else None
+        upi_ref = _extract_upi_ref(combined)
 
         # Deduplicate within this PDF by UPI ref
         if upi_ref and upi_ref in seen_upis:
+            result.deduped_in_file += 1
             continue
         if upi_ref:
             seen_upis.add(upi_ref)
 
         merchant_name, merchant_sub = _extract_merchant(combined)
 
-        transactions.append(
+        result.transactions.append(
             ParsedTransaction(
                 transaction_date=dt,
                 merchant_name=merchant_name,
@@ -185,4 +222,4 @@ def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
             )
         )
 
-    return transactions
+    return result

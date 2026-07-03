@@ -1,3 +1,5 @@
+import hashlib
+import logging
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -10,6 +12,8 @@ from app.schemas.transaction import DriveImportRequest
 from app.services.pdf_parser import parse_pdf
 from app.services.categorizer import categorize_merchants
 from app.services import drive as drive_svc
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/import", tags=["import"])
 
@@ -29,25 +33,51 @@ def _fmt_import(imp: PdfImport) -> dict:
     }
 
 
+async def _check_already_imported(pdf_bytes: bytes, user: User, db: AsyncSession) -> str:
+    """Return the sha256 of the PDF; raise 409 if this user already imported it."""
+    content_hash = hashlib.sha256(pdf_bytes).hexdigest()
+    existing = await db.execute(
+        select(PdfImport).where(
+            PdfImport.user_id == user.id,
+            PdfImport.content_hash == content_hash,
+            PdfImport.status == ImportStatus.done,
+        )
+    )
+    prior = existing.scalars().first()
+    if prior:
+        raise HTTPException(
+            status_code=409,
+            detail=f"This statement was already imported on {prior.imported_at.date().isoformat()}",
+        )
+    return content_hash
+
+
 async def _process_pdf(
     pdf_bytes: bytes,
     filename: str,
+    content_hash: str,
     user: User,
     db: AsyncSession,
     access_token: str | None = None,
-) -> PdfImport:
-    """Parse PDF, deduplicate, categorize, persist transactions and return PdfImport record."""
+    upload_pdf_to_drive: bool = True,
+) -> tuple[PdfImport, dict]:
+    """Parse PDF, deduplicate, categorize, persist transactions.
+
+    Returns (PdfImport record, stats dict with parsed/skipped counts).
+    """
     pdf_import = PdfImport(
         user_id=user.id,
         filename=filename,
+        content_hash=content_hash,
         status=ImportStatus.processing,
         total_transactions=0,
     )
     db.add(pdf_import)
-    await db.flush()
+    # Commit now so a FAILED status survives the rollback triggered by a raise below
+    await db.commit()
 
     try:
-        parsed = parse_pdf(pdf_bytes)
+        parse_result = parse_pdf(pdf_bytes)
 
         # Collect existing UPI refs to skip duplicates across imports
         existing_upis_result = await db.execute(
@@ -58,9 +88,11 @@ async def _process_pdf(
         )
         existing_upis: set[str] = {r[0] for r in existing_upis_result.all()}
 
+        skipped_cross_import = 0
         new_txns = []
-        for p in parsed:
+        for p in parse_result.transactions:
             if p.upi_ref and p.upi_ref in existing_upis:
+                skipped_cross_import += 1
                 continue
             new_txns.append(p)
             if p.upi_ref:
@@ -102,10 +134,13 @@ async def _process_pdf(
                     folder_id = drive_svc.get_or_create_paylens_folder(access_token)
                     user.drive_folder_id = folder_id
 
-                drive_file_id = drive_svc.upload_file_to_drive(
-                    access_token, folder_id, filename, pdf_bytes
-                )
-                pdf_import.drive_file_id = drive_file_id
+                # Skip the PDF upload when the file already lives in Drive
+                # (Drive imports) — only the JSON snapshot is stored then
+                if upload_pdf_to_drive:
+                    drive_file_id = drive_svc.upload_file_to_drive(
+                        access_token, folder_id, filename, pdf_bytes
+                    )
+                    pdf_import.drive_file_id = drive_file_id
 
                 snapshot = {
                     "filename": filename,
@@ -125,16 +160,22 @@ async def _process_pdf(
                     access_token, folder_id, filename.replace(".pdf", "_snapshot.json"), snapshot
                 )
             except Exception:
-                pass  # Drive upload is best-effort; don't fail the import
+                logger.warning("Drive upload failed for import %s", pdf_import.id, exc_info=True)
 
         await db.flush()
 
-    except Exception as e:
+    except Exception:
+        logger.exception("PDF processing failed for import %s", pdf_import.id)
         pdf_import.status = ImportStatus.failed
-        await db.flush()
-        raise HTTPException(status_code=500, detail=f"PDF processing failed: {e}")
+        await db.commit()  # persist FAILED before raising — the raise rolls back the session
+        raise HTTPException(status_code=500, detail="PDF processing failed")
 
-    return pdf_import
+    stats = {
+        "parsed_count": len(parse_result.transactions),
+        "skipped_duplicates": skipped_cross_import + parse_result.deduped_in_file,
+        "skipped_unparsed": parse_result.skipped_no_direction,
+    }
+    return pdf_import, stats
 
 
 @router.post("/upload")
@@ -151,8 +192,12 @@ async def upload_pdf(
     if len(pdf_bytes) > 20 * 1024 * 1024:  # 20 MB guard
         raise HTTPException(status_code=413, detail="File too large (max 20 MB)")
 
-    imp = await _process_pdf(pdf_bytes, file.filename, current_user, db, x_google_access_token)
-    return _ok(_fmt_import(imp), f"Imported {imp.total_transactions} transactions")
+    content_hash = await _check_already_imported(pdf_bytes, current_user, db)
+    imp, stats = await _process_pdf(
+        pdf_bytes, file.filename, content_hash, current_user, db,
+        access_token=x_google_access_token, upload_pdf_to_drive=True,
+    )
+    return _ok(_fmt_import(imp) | stats, f"Imported {imp.total_transactions} transactions")
 
 
 @router.post("/drive")
@@ -167,10 +212,14 @@ async def import_from_drive(
 
     pdf_bytes = drive_svc.download_file_from_drive(x_google_access_token, payload.drive_file_id)
     filename = f"drive_{payload.drive_file_id}.pdf"
-    imp = await _process_pdf(pdf_bytes, filename, current_user, db, x_google_access_token)
+    content_hash = await _check_already_imported(pdf_bytes, current_user, db)
+    imp, stats = await _process_pdf(
+        pdf_bytes, filename, content_hash, current_user, db,
+        access_token=x_google_access_token, upload_pdf_to_drive=False,
+    )
     imp.drive_file_id = payload.drive_file_id
     await db.flush()
-    return _ok(_fmt_import(imp), f"Imported {imp.total_transactions} transactions from Drive")
+    return _ok(_fmt_import(imp) | stats, f"Imported {imp.total_transactions} transactions from Drive")
 
 
 @router.get("/history")

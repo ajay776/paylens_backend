@@ -20,6 +20,7 @@ class PdfImport(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     filename: Mapped[str] = mapped_column(String, nullable=False)
     drive_file_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)  # sha256 of the PDF bytes
     status: Mapped[ImportStatus] = mapped_column(SAEnum(ImportStatus, name="importstatus", create_type=False, values_callable=lambda obj: [e.value for e in obj]), nullable=False, default=ImportStatus.processing)
     total_transactions: Mapped[int] = mapped_column(Integer, default=0)
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
