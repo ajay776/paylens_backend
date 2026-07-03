@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_, func
 from app.core.database import get_db
 from app.core.deps import get_current_user
+from app.core.timeutil import APP_TZ, today_app, month_bounds
 from app.models.user import User
 from app.models.transaction import Transaction, CategoryEnum
 from app.schemas.transaction import CategoryUpdateRequest
@@ -12,7 +13,9 @@ router = APIRouter(prefix="/transactions", tags=["transactions"])
 
 
 def _format_date_display(dt: datetime) -> str:
-    today = date.today()
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(APP_TZ)
+    today = today_app()
     if dt.date() == today:
         return f"Today, {dt.strftime('%I:%M %p')}"
     elif dt.date() == today - timedelta(days=1):
@@ -71,8 +74,7 @@ async def list_transactions(
     if month:
         try:
             year, mon = int(month[:4]), int(month[5:7])
-            start = datetime(year, mon, 1)
-            end = datetime(year + 1, 1, 1) if mon == 12 else datetime(year, mon + 1, 1)
+            start, end = month_bounds(year, mon)
             filters.append(Transaction.transaction_date >= start)
             filters.append(Transaction.transaction_date < end)
         except (ValueError, IndexError):

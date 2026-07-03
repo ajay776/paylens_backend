@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from app.core.database import get_db
 from app.core.deps import get_current_user
+from app.core.timeutil import APP_TZ, now_app, today_app, month_bounds
 from app.models.user import User
 from app.models.transaction import Transaction, CategoryEnum
 
@@ -35,14 +36,8 @@ def _parse_month(month_str: str | None) -> tuple[int, int]:
             return year, mon
         except (ValueError, IndexError):
             raise HTTPException(status_code=400, detail="Invalid month format. Use YYYY-MM")
-    now = datetime.now()
+    now = now_app()
     return now.year, now.month
-
-
-def _month_bounds(year: int, month: int) -> tuple[datetime, datetime]:
-    start = datetime(year, month, 1)
-    end = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
-    return start, end
 
 
 @router.get("/summary")
@@ -52,7 +47,7 @@ async def summary(
     current_user: User = Depends(get_current_user),
 ):
     year, mon = _parse_month(month)
-    start, end = _month_bounds(year, mon)
+    start, end = month_bounds(year, mon)
 
     base = and_(
         Transaction.user_id == current_user.id,
@@ -68,18 +63,18 @@ async def summary(
         ).where(base)
     )
     row = agg.one()
-    total_spent = int(row.spent or 0)
-    total_received = int(row.received or 0)
+    total_spent = int(round(row.spent or 0))
+    total_received = int(round(row.received or 0))
     count = row.count or 0
 
     # Days elapsed in the month (for avg per day)
-    today = date.today()
+    today = today_app()
     if year == today.year and mon == today.month:
         days_elapsed = today.day
     else:
         import calendar
         days_elapsed = calendar.monthrange(year, mon)[1]
-    avg_per_day = total_spent // max(days_elapsed, 1)
+    avg_per_day = round(total_spent / max(days_elapsed, 1))
 
     top_cat_res = await db.execute(
         select(Transaction.category, func.sum(Transaction.amount).label("total"))
@@ -118,7 +113,7 @@ async def by_category(
     current_user: User = Depends(get_current_user),
 ):
     year, mon = _parse_month(month)
-    start, end = _month_bounds(year, mon)
+    start, end = month_bounds(year, mon)
 
     result = await db.execute(
         select(Transaction.category, func.sum(Transaction.amount).label("total"))
@@ -135,9 +130,9 @@ async def by_category(
     )
     rows = result.all()
     data = [
-        {"category": r.category.value, "amount": int(r.total)}
+        {"category": r.category.value, "amount": int(round(r.total))}
         for r in rows
-        if int(r.total) > 0
+        if r.total > 0
     ]
     return _ok(data)
 
@@ -148,7 +143,7 @@ async def monthly_trend(
     current_user: User = Depends(get_current_user),
 ):
     """Return last 6 months of spend — always exactly 6 entries, oldest first."""
-    today = date.today()
+    today = today_app()
     months = []
     for i in range(5, -1, -1):
         # Go back i months from current
@@ -161,7 +156,7 @@ async def monthly_trend(
 
     spend_map: dict[tuple[int, int], int] = {}
     for year, mon in months:
-        start, end = _month_bounds(year, mon)
+        start, end = month_bounds(year, mon)
         res = await db.execute(
             select(func.sum(Transaction.amount)).where(
                 and_(
@@ -172,7 +167,7 @@ async def monthly_trend(
                 )
             )
         )
-        spend_map[(year, mon)] = int(res.scalar() or 0)
+        spend_map[(year, mon)] = int(round(res.scalar() or 0))
 
     data = [
         {"month": month_abbr[mon], "value": spend_map.get((year, mon), 0)}
@@ -188,7 +183,7 @@ async def top_merchants(
     current_user: User = Depends(get_current_user),
 ):
     year, mon = _parse_month(month)
-    start, end = _month_bounds(year, mon)
+    start, end = month_bounds(year, mon)
 
     result = await db.execute(
         select(
@@ -218,7 +213,7 @@ async def top_merchants(
             "name": name,
             "logo": name[0].upper() if name else "?",
             "color": color,
-            "amount": int(r.total),
+            "amount": int(round(r.total)),
             "txns": r.txns,
         })
     return _ok(data)
@@ -230,31 +225,33 @@ async def spending_heatmap(
     current_user: User = Depends(get_current_user),
 ):
     """Return 84 intensity values for the last 12 weeks (week 0 = oldest)."""
-    today = date.today()
+    today = today_app()
     # Align to the start of the current week (Monday)
     week_start = today - timedelta(days=today.weekday())
     # Go back 11 more weeks = 12 weeks total
     period_start = week_start - timedelta(weeks=11)
 
+    # Bucket days in the app timezone, not the DB session timezone
+    local_day = func.date(func.timezone(APP_TZ.key, Transaction.transaction_date))
     result = await db.execute(
         select(
-            func.date(Transaction.transaction_date).label("day"),
+            local_day.label("day"),
             func.sum(Transaction.amount).label("total"),
         )
         .where(
             and_(
                 Transaction.user_id == current_user.id,
                 Transaction.is_sent == True,
-                func.date(Transaction.transaction_date) >= period_start,
-                func.date(Transaction.transaction_date) <= today,
+                local_day >= period_start,
+                local_day <= today,
             )
         )
-        .group_by(func.date(Transaction.transaction_date))
+        .group_by(local_day)
     )
     spend_by_day: dict[date, int] = {}
     for row in result.all():
         day = row.day if isinstance(row.day, date) else datetime.strptime(str(row.day), "%Y-%m-%d").date()
-        spend_by_day[day] = int(row.total)
+        spend_by_day[day] = int(round(row.total))
 
     def _intensity(amount: int) -> int:
         if amount == 0:

@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     # App
     app_name: str = "PayLens API"
     debug: bool = False
+    app_timezone: str = "Asia/Kolkata"
     secret_key: str
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24 * 7  # 7 days
