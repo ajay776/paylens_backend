@@ -1,3 +1,4 @@
+import uuid
 from datetime import date, timedelta, datetime
 from fastapi import APIRouter, Depends, Query, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,7 +82,9 @@ async def list_transactions(
             raise HTTPException(status_code=400, detail="Invalid month format. Use YYYY-MM")
 
     if search:
-        filters.append(Transaction.merchant_name.ilike(f"%{search}%"))
+        # Escape LIKE wildcards so user input can't inject % / _ patterns
+        escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        filters.append(Transaction.merchant_name.ilike(f"%{escaped}%", escape="\\"))
 
     if group_by == "name":
         offset = (page - 1) * limit
@@ -122,7 +125,7 @@ async def list_transactions(
 
 @router.patch("/{transaction_id}/category")
 async def update_category(
-    transaction_id: str,
+    transaction_id: uuid.UUID,
     payload: CategoryUpdateRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),

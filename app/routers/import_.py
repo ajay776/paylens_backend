@@ -1,10 +1,13 @@
 import hashlib
 import logging
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Header
+import uuid
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Header, Request
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.core.database import get_db
 from app.core.deps import get_current_user
+from app.core.ratelimit import limiter
 from app.models.user import User
 from app.models.transaction import Transaction, CategoryEnum
 from app.models.pdf_import import PdfImport, ImportStatus
@@ -16,6 +19,24 @@ from app.services import drive as drive_svc
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/import", tags=["import"])
+
+MAX_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
+_PDF_MAGIC = b"%PDF"
+
+
+async def _read_upload_capped(file: UploadFile) -> bytes:
+    """Read an upload in chunks, aborting as soon as it exceeds the size cap."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_PDF_BYTES:
+            raise HTTPException(status_code=413, detail="File too large (max 20 MB)")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _ok(data, message="OK"):
@@ -77,7 +98,7 @@ async def _process_pdf(
     await db.commit()
 
     try:
-        parse_result = parse_pdf(pdf_bytes)
+        parse_result = await run_in_threadpool(parse_pdf, pdf_bytes)
 
         # Collect existing UPI refs to skip duplicates across imports
         existing_upis_result = await db.execute(
@@ -100,7 +121,7 @@ async def _process_pdf(
 
         # Single batch Groq categorization
         merchant_names = [t.merchant_name for t in new_txns]
-        categories = categorize_merchants(merchant_names)
+        categories = await categorize_merchants(merchant_names)
 
         txn_records = []
         for p, cat_str in zip(new_txns, categories):
@@ -131,14 +152,16 @@ async def _process_pdf(
             try:
                 folder_id = user.drive_folder_id
                 if not folder_id:
-                    folder_id = drive_svc.get_or_create_paylens_folder(access_token)
+                    folder_id = await run_in_threadpool(
+                        drive_svc.get_or_create_paylens_folder, access_token
+                    )
                     user.drive_folder_id = folder_id
 
                 # Skip the PDF upload when the file already lives in Drive
                 # (Drive imports) — only the JSON snapshot is stored then
                 if upload_pdf_to_drive:
-                    drive_file_id = drive_svc.upload_file_to_drive(
-                        access_token, folder_id, filename, pdf_bytes
+                    drive_file_id = await run_in_threadpool(
+                        drive_svc.upload_file_to_drive, access_token, folder_id, filename, pdf_bytes
                     )
                     pdf_import.drive_file_id = drive_file_id
 
@@ -156,7 +179,8 @@ async def _process_pdf(
                         for t in txn_records
                     ],
                 }
-                drive_svc.upload_json_snapshot(
+                await run_in_threadpool(
+                    drive_svc.upload_json_snapshot,
                     access_token, folder_id, filename.replace(".pdf", "_snapshot.json"), snapshot
                 )
             except Exception:
@@ -179,7 +203,9 @@ async def _process_pdf(
 
 
 @router.post("/upload")
+@limiter.limit("5/minute")
 async def upload_pdf(
+    request: Request,
     file: UploadFile = File(...),
     x_google_access_token: str | None = Header(None),
     db: AsyncSession = Depends(get_db),
@@ -188,9 +214,9 @@ async def upload_pdf(
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are accepted")
 
-    pdf_bytes = await file.read()
-    if len(pdf_bytes) > 20 * 1024 * 1024:  # 20 MB guard
-        raise HTTPException(status_code=413, detail="File too large (max 20 MB)")
+    pdf_bytes = await _read_upload_capped(file)
+    if not pdf_bytes.startswith(_PDF_MAGIC):
+        raise HTTPException(status_code=400, detail="File is not a valid PDF")
 
     content_hash = await _check_already_imported(pdf_bytes, current_user, db)
     imp, stats = await _process_pdf(
@@ -201,7 +227,9 @@ async def upload_pdf(
 
 
 @router.post("/drive")
+@limiter.limit("5/minute")
 async def import_from_drive(
+    request: Request,
     payload: DriveImportRequest,
     x_google_access_token: str | None = Header(None),
     db: AsyncSession = Depends(get_db),
@@ -210,7 +238,11 @@ async def import_from_drive(
     if not x_google_access_token:
         raise HTTPException(status_code=400, detail="X-Google-Access-Token header required for Drive access")
 
-    pdf_bytes = drive_svc.download_file_from_drive(x_google_access_token, payload.drive_file_id)
+    pdf_bytes = await run_in_threadpool(
+        drive_svc.download_file_from_drive, x_google_access_token, payload.drive_file_id
+    )
+    if not pdf_bytes.startswith(_PDF_MAGIC):
+        raise HTTPException(status_code=400, detail="Drive file is not a valid PDF")
     filename = f"drive_{payload.drive_file_id}.pdf"
     content_hash = await _check_already_imported(pdf_bytes, current_user, db)
     imp, stats = await _process_pdf(
@@ -238,7 +270,7 @@ async def import_history(
 
 @router.delete("/{import_id}")
 async def delete_import(
-    import_id: str,
+    import_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):

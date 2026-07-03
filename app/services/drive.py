@@ -57,10 +57,21 @@ def upload_file_to_drive(
     return file["id"]
 
 
+MAX_DRIVE_BYTES = 20 * 1024 * 1024  # 20 MB
+
+
 def download_file_from_drive(access_token: str, file_id: str) -> bytes:
-    """Download a Drive file and return its raw bytes."""
+    """Download a Drive file and return its raw bytes (size/type checked first)."""
     service = _drive_service(access_token)
     try:
+        meta = service.files().get(fileId=file_id, fields="size,mimeType").execute()
+        size = int(meta.get("size", 0))
+        mime = meta.get("mimeType", "")
+        if size and size > MAX_DRIVE_BYTES:
+            raise HTTPException(status_code=413, detail="Drive file too large (max 20 MB)")
+        if mime and mime != "application/pdf":
+            raise HTTPException(status_code=400, detail="Drive file is not a PDF")
+
         request = service.files().get_media(fileId=file_id)
         buf = io.BytesIO()
         downloader = MediaIoBaseDownload(buf, request)
@@ -68,10 +79,12 @@ def download_file_from_drive(access_token: str, file_id: str) -> bytes:
         while not done:
             _, done = downloader.next_chunk()
         return buf.getvalue()
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Could not fetch file from Drive: {e}",
+            detail="Could not fetch file from Drive",
         )
 
 
