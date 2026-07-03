@@ -155,15 +155,25 @@ Upload a Google Pay PDF statement (multipart form). Parses the PDF, deduplicates
     "drive_file_id": "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs",
     "status": "DONE",
     "total_transactions": 47,
-    "imported_at": "2025-05-04T10:30:00.000000"
+    "imported_at": "2025-05-04T10:30:00.000000",
+    "parsed_count": 49,
+    "skipped_duplicates": 2,
+    "skipped_unparsed": 1
   },
   "message": "Imported 47 transactions"
 }
 ```
 
+| Extra field | Description |
+|-------------|-------------|
+| `parsed_count` | Transactions successfully parsed from the PDF |
+| `skipped_duplicates` | Rows skipped because their UPI ref already exists (within this PDF or from earlier imports) |
+| `skipped_unparsed` | Blocks with a date and amount but no recognizable direction (statement headers/summaries) |
+
 **`status` values:** `PROCESSING` | `DONE` | `FAILED`
 
 **Response `400`** — Not a PDF or file too large
+**Response `409`** — This exact statement (same content) was already imported
 **Response `500`** — PDF parsing or DB error
 
 ---
@@ -208,6 +218,9 @@ Fetch a PDF from the user's Google Drive by file ID and process it.
 ```
 
 **Response `400`** — Missing access token or Drive error
+**Response `409`** — This exact statement (same content) was already imported
+
+> The response includes the same `parsed_count` / `skipped_duplicates` / `skipped_unparsed` fields as `/import/upload`. The PDF is **not** re-uploaded to Drive (it already lives there); only the JSON snapshot is stored.
 
 ---
 
@@ -676,7 +689,7 @@ Daily spend intensity for the last 12 weeks (84 days). Suitable for a GitHub-sty
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `heatmap` | `integer[84]` | Always exactly 84 values. Index 0 = oldest day, index 83 = today. |
+| `heatmap` | `integer[84]` | Always exactly 84 values. Index 0 = Monday 12 weeks ago, index 83 = Sunday of the current week. Days after today are `0`. |
 
 **Intensity scale**
 
@@ -748,15 +761,7 @@ Send a message to the PayLens AI assistant. The assistant uses intent detection 
 
 ---
 
-**Intent detection rules** (based on message keywords):
-
-| Keywords in message | `kind` returned |
-|--------------------|-----------------|
-| `"most"` or `"where"` | `topspend` |
-| `"save"` or `"2000"` | `savings` |
-| `"upi"` or `"transfer"` | `transfers` |
-| `"compare"` or `"last"` | `compare` |
-| anything else | `text` |
+**Intent detection** is LLM-based: a fast classification call maps the message to one of `topspend` · `savings` · `transfers` · `compare` · `text` and extracts the month the user is asking about (e.g. *"how much did I spend in April?"* → April of that year; *"last month"* → the previous month). The structured payload and the text reply are both built from that month's data, so they always agree. If no month is mentioned, the current month (IST) is used.
 
 ---
 
@@ -1118,7 +1123,7 @@ Add an expense to a group. Cost is split **equally** among all members in `split
 
 #### `POST /splits/settle`
 
-Record a payment from the **current user to a friend**, reducing the outstanding balance.
+Record a settlement between the current user and a friend within a group.
 
 **Auth required.**
 
@@ -1127,15 +1132,17 @@ Record a payment from the **current user to a friend**, reducing the outstanding
 {
   "friend_id": "uuid-aman",
   "amount": 1450,
-  "group_id": "uuid-goa"
+  "group_id": "uuid-goa",
+  "direction": "paying"
 }
 ```
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `friend_id` | `string` | Yes | `SplitMember` UUID of the friend being paid |
+| `friend_id` | `string` | Yes | `SplitMember` UUID of the friend being settled with. Must be a member of `group_id`. |
 | `amount` | `integer` | Yes | Rupees, must be > 0 |
-| `group_id` | `string` | No | Scope settlement to a specific group |
+| `group_id` | `string` | Yes | Group the settlement belongs to (settlements are always group-scoped so balances reconcile) |
+| `direction` | `string` | No | `paying` (default) = you pay the friend · `receiving` = the friend pays you |
 
 **Response `201`**
 ```json
@@ -1145,7 +1152,10 @@ Record a payment from the **current user to a friend**, reducing the outstanding
 **Errors**
 | Code | Reason |
 |------|--------|
+| `400` | Invalid UUID or friend not a member of the group |
 | `404` | Friend or group not found |
+
+> Friend↔friend debts are out of scope: this is a single-user ledger, so only balances between **you** and each friend are tracked.
 
 ---
 
@@ -1253,6 +1263,7 @@ All errors follow the same envelope. Common HTTP status codes:
 | `GROQ_MODEL` | No | Groq model ID. Default: `llama-3.3-70b-versatile` |
 | `ALGORITHM` | No | JWT algorithm. Default: `HS256` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | No | JWT TTL in minutes. Default: `10080` (7 days) |
+| `APP_TIMEZONE` | No | IANA timezone for all date bucketing ("today", month bounds, statement times). Default: `Asia/Kolkata` |
 | `CORS_ORIGINS` | No | JSON array of allowed origins. Default: `["*"]` |
 | `DEBUG` | No | Enable SQLAlchemy query logging. Default: `false` |
 
