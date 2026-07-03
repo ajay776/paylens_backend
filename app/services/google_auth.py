@@ -12,13 +12,18 @@ def verify_google_id_token(token: str) -> dict:
             google_requests.Request(),
             settings.google_client_id,
         )
+        if not idinfo.get("email_verified", False):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google account email is not verified",
+            )
         return {
             "google_id": idinfo["sub"],
             "email": idinfo["email"],
             "name": idinfo.get("name", idinfo["email"].split("@")[0]),
         }
-    except ValueError as e:
+    except ValueError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid Google token: {e}",
+            detail="Invalid Google token",
         )

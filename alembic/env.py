@@ -11,6 +11,7 @@ import app.models.user  # noqa: F401
 import app.models.transaction  # noqa: F401
 import app.models.pdf_import  # noqa: F401
 import app.models.splits  # noqa: F401
+import app.models.refresh_token  # noqa: F401
 
 from app.core.config import settings
 
