@@ -42,11 +42,25 @@ Every endpoint (success or error) returns the same top-level shape:
 
 ## Authentication
 
-All endpoints except `POST /auth/google` require a Bearer token in the `Authorization` header:
+All endpoints except `POST /auth/google` and `POST /auth/refresh` require a Bearer token in the `Authorization` header:
 
 ```
 Authorization: Bearer <access_token>
 ```
+
+**Access tokens are short-lived (30 min).** `POST /auth/google` returns both an `access_token` and a `refresh_token`. When the access token expires, call `POST /auth/refresh` with the refresh token to get a new pair — the old refresh token is **rotated** (invalidated) on each use. Reusing an already-used refresh token revokes the whole family (theft protection). `POST /auth/logout` revokes a refresh token.
+
+## Rate limits
+
+| Endpoint | Limit |
+|----------|-------|
+| `POST /auth/google` | 10 / min |
+| `POST /auth/refresh` | 10 / min |
+| `POST /ai/chat` | 10 / min |
+| `POST /import/upload` | 5 / min |
+| `POST /import/drive` | 5 / min |
+
+Exceeding a limit returns `429` with the standard error envelope. Limits key on the authenticated user (or client IP for unauthenticated calls).
 
 ---
 
@@ -90,13 +104,34 @@ Verify a Google ID token (obtained by the Flutter app after Google Sign-In), ups
 }
 ```
 
-**Response `401`** — Invalid or expired Google token
+The `data` object also includes a `refresh_token` (string) and `token_type: "bearer"`.
+
+**Response `401`** — Invalid, expired, or unverified Google token
+
+---
+
+#### `POST /auth/refresh`
+
+Exchange a refresh token for a new access + refresh token pair. The presented refresh token is rotated (invalidated). **No access-token auth required.**
+
+**Request body**
 ```json
-{
-  "success": false,
-  "data": null,
-  "message": "Invalid Google token: ..."
-}
+{ "refresh_token": "..." }
+```
+
+**Response `200`** — `{ "access_token": "...", "refresh_token": "...", "token_type": "bearer" }` (inside the envelope)
+
+**Response `401`** — Refresh token invalid, expired, or already used
+
+---
+
+#### `POST /auth/logout`
+
+Revoke a refresh token. **Auth required.**
+
+**Request body**
+```json
+{ "refresh_token": "..." }
 ```
 
 ---
@@ -1227,8 +1262,10 @@ All errors follow the same envelope. Common HTTP status codes:
 | `400` | Bad request — invalid input, missing field, wrong format |
 | `401` | Unauthorized — missing, invalid, or expired JWT |
 | `404` | Not found — resource doesn't exist or belongs to another user |
+| `409` | Conflict — this exact statement was already imported |
 | `413` | Payload too large — PDF exceeds 20 MB |
 | `422` | Validation error — field value fails schema validation |
+| `429` | Too many requests — rate limit exceeded |
 | `500` | Internal server error |
 
 **Example `401`**
@@ -1262,17 +1299,23 @@ All errors follow the same envelope. Common HTTP status codes:
 | `GROQ_API_KEY` | Yes | API key from [console.groq.com](https://console.groq.com/keys) |
 | `GROQ_MODEL` | No | Groq model ID. Default: `llama-3.3-70b-versatile` |
 | `ALGORITHM` | No | JWT algorithm. Default: `HS256` |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | JWT TTL in minutes. Default: `10080` (7 days) |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | Access-token TTL in minutes. Default: `30` |
+| `REFRESH_TOKEN_EXPIRE_DAYS` | No | Refresh-token TTL in days. Default: `30` |
 | `APP_TIMEZONE` | No | IANA timezone for all date bucketing ("today", month bounds, statement times). Default: `Asia/Kolkata` |
-| `CORS_ORIGINS` | No | JSON array of allowed origins. Default: `["*"]` |
+| `ENABLE_DOCS` | No | Serve `/docs` and `/redoc`. Set `false` in production. Default: `true` |
+| `CORS_ORIGINS` | No | JSON array of allowed origins. Default: `["*"]`. Credentials are only enabled when this is not the wildcard. |
 | `DEBUG` | No | Enable SQLAlchemy query logging. Default: `false` |
+
+> **SECRET_KEY is required and validated at startup** — the app refuses to boot if it's the placeholder or shorter than 32 characters.
 
 ---
 
 ## Quick Reference
 
 ```
-POST   /auth/google                   No auth  — exchange Google ID token for JWT
+POST   /auth/google                   No auth  — exchange Google ID token for token pair
+POST   /auth/refresh                  No auth  — rotate refresh token for a new pair
+POST   /auth/logout                   Auth     — revoke a refresh token
 GET    /auth/me                       Auth     — current user profile
 
 POST   /import/upload                 Auth     — upload PDF (multipart)

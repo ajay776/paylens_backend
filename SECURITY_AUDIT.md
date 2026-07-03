@@ -1,5 +1,11 @@
 # PayLens Backend — Security & Code Review
 
+> **Remediation status (2026-07-03):** Most findings below are now **FIXED** in code — see the status line under each. Two items require **action only you can take**:
+> - 🔴 **Rotate the leaked Google OAuth client secret and Groq API key** in their respective consoles. They were present in `.env` and in any Docker image built before the `.dockerignore` was added — treat both as compromised.
+> - After rotating, put the new values in `.env` (never commit them).
+>
+> Remaining deferred (low priority): L3 invite-redeem endpoint (product feature), L4 friend↔friend debts (documented design limitation), and moving to a per-request async Drive client. Everything else is addressed.
+
 **Date:** 2026-07-03
 **Scope:** Full repository (`app/`, `alembic/`, Docker/config files) at commit `67004b1`.
 **Stack:** FastAPI + SQLAlchemy (async) + PostgreSQL + Google OAuth + Groq (LLM) + Google Drive.
