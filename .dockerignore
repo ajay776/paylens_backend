@@ -1,0 +1,31 @@
+# Secrets — never bake into image layers
+.env
+.env.*
+!.env.example
+
+# VCS
+.git
+.gitignore
+
+# Personal data / assets
+*.pdf
+*.png
+*.jpg
+*.jpeg
+
+# Python
+__pycache__
+*.py[cod]
+venv
+.venv
+.pytest_cache
+.mypy_cache
+
+# Dev-only
+tests
+requirements-dev.txt
+SECURITY_AUDIT.md
+BUSINESS_LOGIC_REVIEW.md
+docker-compose.yml
+docker-compose.override.yml
+README.md
