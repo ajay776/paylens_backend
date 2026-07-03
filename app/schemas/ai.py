@@ -1,8 +1,9 @@
+from typing import Literal
 from pydantic import BaseModel
 
 
 class ConversationMessage(BaseModel):
-    role: str  # "user" or "assistant"
+    role: Literal["user", "assistant"]
     content: str
 
 

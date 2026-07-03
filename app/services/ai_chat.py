@@ -1,11 +1,13 @@
-"""AI chat assistant with intent detection and Groq API integration."""
+"""AI chat assistant with LLM intent classification and Groq API integration."""
+import json
 import logging
+import re
 from openai import OpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
-from datetime import datetime, date, timezone
 from calendar import month_abbr
 from app.core.config import settings
+from app.core.timeutil import now_app, month_bounds
 from app.models.transaction import Transaction, CategoryEnum
 from app.models.user import User
 from app.schemas.ai import AiChatRequest, AiChatResponse
@@ -17,29 +19,65 @@ _groq_client = OpenAI(
     base_url="https://api.groq.com/openai/v1",
 )
 
+_VALID_INTENTS = {"topspend", "savings", "transfers", "compare", "text"}
 
-def _detect_intent(message: str) -> str:
-    msg = message.lower()
-    if "most" in msg or "where" in msg:
-        return "topspend"
-    if "save" in msg or "2000" in msg:
-        return "savings"
-    if "upi" in msg or "transfer" in msg:
-        return "transfers"
-    if "compare" in msg or "last" in msg:
-        return "compare"
-    return "text"
+_CLASSIFY_PROMPT = """You classify a personal-finance chat message into an intent and extract the month it refers to.
+
+Intents:
+- topspend: asking where/what they spend the most on, biggest category/merchant
+- savings: asking how to save money or cut spending
+- transfers: asking about UPI/person-to-person transfers
+- compare: asking to compare spending between months/periods
+- text: anything else (greetings, general questions)
+
+Today's date: {today}
+
+Return ONLY a JSON object, no explanations:
+{{"intent": "topspend|savings|transfers|compare|text", "month": "YYYY-MM or null"}}
+
+"month" is the calendar month the user asks about ("in April" -> that year's April,
+"last month" -> the month before today). Use null when no month is mentioned."""
+
+
+def _extract_json_object(raw: str) -> dict:
+    """Parse a JSON object from an LLM reply, tolerating markdown fences."""
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    return json.loads(m.group(0) if m else raw)
+
+
+def _classify_intent(message: str) -> tuple[str, tuple[int, int] | None]:
+    """Return (intent, (year, month) | None). Falls back to ("text", None) on any error."""
+    today = now_app().date()
+    try:
+        response = _groq_client.chat.completions.create(
+            model=settings.groq_model,
+            messages=[
+                {"role": "system", "content": _CLASSIFY_PROMPT.format(today=today.isoformat())},
+                {"role": "user", "content": message},
+            ],
+            temperature=0.0,
+            max_tokens=60,
+        )
+        parsed = _extract_json_object(response.choices[0].message.content.strip())
+        intent = parsed.get("intent")
+        if intent not in _VALID_INTENTS:
+            intent = "text"
+
+        target = None
+        month_str = parsed.get("month")
+        if isinstance(month_str, str) and re.fullmatch(r"\d{4}-\d{2}", month_str):
+            year, mon = int(month_str[:4]), int(month_str[5:7])
+            if 1 <= mon <= 12:
+                target = (year, mon)
+        return intent, target
+    except Exception as e:
+        logger.warning("Intent classification failed: %s — falling back to 'text'", e)
+        return "text", None
 
 
 async def _get_summary(db: AsyncSession, user_id, year: int, month: int) -> dict:
-    """Fetch current month summary stats from DB."""
-    from datetime import datetime
-    start = datetime(year, month, 1)
-    # last day of month
-    if month == 12:
-        end = datetime(year + 1, 1, 1)
-    else:
-        end = datetime(year, month + 1, 1)
+    """Fetch month summary stats from DB."""
+    start, end = month_bounds(year, month)
 
     result = await db.execute(
         select(
@@ -105,8 +143,7 @@ async def _get_summary(db: AsyncSession, user_id, year: int, month: int) -> dict
 
 
 async def _build_topspend_payload(db: AsyncSession, user_id, year: int, month: int) -> dict:
-    start = datetime(year, month, 1)
-    end = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
+    start, end = month_bounds(year, month)
 
     result = await db.execute(
         select(
@@ -151,10 +188,22 @@ async def _build_topspend_payload(db: AsyncSession, user_id, year: int, month: i
     }
 
 
+# Estimated achievable saving as a share of actual category spend
+_SAVINGS_RATE = 0.15
+_SAVINGS_TIP_TEXT = {
+    "food": "Cook at home 2-3 days a week",
+    "shopping": "Use cashback cards and wait for sales",
+    "travel": "Try public transport or carpooling",
+    "recharge": "Switch to annual plan for savings",
+    "bills": "Review subscriptions, cancel unused ones",
+    "transfer": "Track split expenses carefully",
+    "others": "Review miscellaneous spending",
+}
+
+
 async def _build_savings_payload(db: AsyncSession, user_id, year: int, month: int) -> dict:
-    """Generate savings tips based on top spending categories."""
-    start = datetime(year, month, 1)
-    end = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
+    """Savings tips with estimates derived from the user's actual category spend."""
+    start, end = month_bounds(year, month)
 
     result = await db.execute(
         select(Transaction.category, func.sum(Transaction.amount).label("total"))
@@ -172,22 +221,15 @@ async def _build_savings_payload(db: AsyncSession, user_id, year: int, month: in
     )
     rows = result.all()
 
-    tip_map = {
-        "food": ("Cook at home 2-3 days a week", 800),
-        "shopping": ("Use cashback cards and wait for sales", 500),
-        "travel": ("Try public transport or carpooling", 600),
-        "recharge": ("Switch to annual plan for savings", 200),
-        "bills": ("Review subscriptions, cancel unused ones", 300),
-        "transfer": ("Track split expenses carefully", 200),
-        "others": ("Review miscellaneous spending", 150),
-    }
-
     tips = []
     total_savings = 0
     for row in rows:
+        spend = int(round(row.total or 0))
+        if spend <= 0:
+            continue
         cat = row.category.value
-        tip_text, save = tip_map.get(cat, ("Review spending in this category", 100))
-        tips.append({"tip": tip_text, "save": save})
+        save = max(50, round(spend * _SAVINGS_RATE))
+        tips.append({"tip": _SAVINGS_TIP_TEXT.get(cat, "Review spending in this category"), "save": save})
         total_savings += save
 
     return {"tips": tips, "total_savings": total_savings}
@@ -211,15 +253,10 @@ async def _build_transfers_payload(db: AsyncSession, user_id) -> dict:
 
 
 async def _build_compare_payload(db: AsyncSession, user_id, year: int, month: int) -> dict:
-    def _month_range(y, m):
-        start = datetime(y, m, 1)
-        end = datetime(y + 1, 1, 1) if m == 12 else datetime(y, m + 1, 1)
-        return start, end
-
-    cur_start, cur_end = _month_range(year, month)
+    cur_start, cur_end = month_bounds(year, month)
     prev_month = month - 1 if month > 1 else 12
     prev_year = year if month > 1 else year - 1
-    prev_start, prev_end = _month_range(prev_year, prev_month)
+    prev_start, prev_end = month_bounds(prev_year, prev_month)
 
     async def _spend(start, end):
         res = await db.execute(
@@ -268,46 +305,17 @@ async def _build_compare_payload(db: AsyncSession, user_id, year: int, month: in
     }
 
 
+_MAX_HISTORY_MESSAGES = 10
+
+
 async def handle_chat(request: AiChatRequest, db: AsyncSession, user: User) -> AiChatResponse:
-    now = datetime.now()
-    year, month = now.year, now.month
+    now = now_app()
 
-    kind = _detect_intent(request.message)
-    summary = await _get_summary(db, user.id, year, month)
+    # 1. Classify intent + extract the month the user is asking about
+    kind, target = _classify_intent(request.message)
+    year, month = target if target else (now.year, now.month)
 
-    system_prompt = f"""You are PayLens AI, a personal finance assistant for Indian users.
-You have access to the user's Google Pay transaction data.
-
-User's current month summary:
-- Total Spent: ₹{summary['total_spent']:,}
-- Total Received: ₹{summary['total_received']:,}
-- Transactions: {summary['count']}
-- Top category: {summary['top_category']}
-- Biggest merchant: {summary['top_merchant']}
-
-Answer in a friendly, concise manner.
-Use ₹ symbol for amounts. Give actionable advice.
-Never make up transaction data not present in the summary above.
-"""
-
-    messages = [{"role": "system", "content": system_prompt}]
-    for h in request.conversation_history:
-        messages.append({"role": h.role, "content": h.content})
-    messages.append({"role": "user", "content": request.message})
-
-    try:
-        response = _groq_client.chat.completions.create(
-            model=settings.groq_model,
-            messages=messages,
-            temperature=0.7,
-            max_tokens=512,
-        )
-        ai_text = response.choices[0].message.content.strip()
-    except Exception as e:
-        logger.error("Groq chat error: %s", e)
-        ai_text = "Sorry, I'm having trouble connecting right now. Please try again."
-
-    # Build payload per intent
+    # 2. Build the structured payload from the DB first, so the reply can reference it
     payload: dict = {}
     try:
         if kind == "topspend":
@@ -320,5 +328,49 @@ Never make up transaction data not present in the summary above.
             payload = await _build_compare_payload(db, user.id, year, month)
     except Exception as e:
         logger.error("Payload build error for kind=%s: %s", kind, e)
+        kind, payload = "text", {}
+
+    summary = await _get_summary(db, user.id, year, month)
+
+    payload_section = ""
+    if payload:
+        payload_section = (
+            "\nStructured data shown to the user alongside your reply "
+            "(your reply MUST be consistent with it):\n"
+            f"{json.dumps(payload, default=str)}\n"
+        )
+
+    system_prompt = f"""You are PayLens AI, a personal finance assistant for Indian users.
+You have access to the user's Google Pay transaction data.
+
+Summary for {month_abbr[month]} {year}:
+- Total Spent: ₹{summary['total_spent']:,}
+- Total Received: ₹{summary['total_received']:,}
+- Transactions: {summary['count']}
+- Top category: {summary['top_category']}
+- Biggest merchant: {summary['top_merchant']}
+{payload_section}
+Answer in a friendly, concise manner.
+Use ₹ symbol for amounts. Give actionable advice.
+Never make up transaction data not present in the data above.
+"""
+
+    messages = [{"role": "system", "content": system_prompt}]
+    for h in request.conversation_history[-_MAX_HISTORY_MESSAGES:]:
+        messages.append({"role": h.role, "content": h.content})
+    messages.append({"role": "user", "content": request.message})
+
+    # 3. Generate the reply with the payload in context
+    try:
+        response = _groq_client.chat.completions.create(
+            model=settings.groq_model,
+            messages=messages,
+            temperature=0.7,
+            max_tokens=512,
+        )
+        ai_text = response.choices[0].message.content.strip()
+    except Exception as e:
+        logger.error("Groq chat error: %s", e)
+        ai_text = "Sorry, I'm having trouble connecting right now. Please try again."
 
     return AiChatResponse(kind=kind, text=ai_text, payload=payload)
