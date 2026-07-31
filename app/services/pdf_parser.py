@@ -4,6 +4,7 @@ import io
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass, field
+import traceback
 
 
 @dataclass
@@ -19,9 +20,21 @@ class ParsedTransaction:
 
 # ── Regex patterns ────────────────────────────────────────────────────────────
 
-# Date: "04 May 2025" or "04 May, 2025" or "04/05/2025"
+# Date: "04 May 2025" or "04 May, 2025" or "04/05/2025 or Jul 28,2026"
 _DATE_DMY = re.compile(
-    r"\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec),?\s+(\d{4})\b",
+    r"\b(?:"
+    r"(\d{1,2})\s+"
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r",?\s+"
+    r"(\d{4})"
+    r"|"
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r"\s+"
+    r"(\d{1,2})"
+    r",?\s*"
+    r"(\d{4})"
+    r")\b",
+
     re.IGNORECASE,
 )
 _DATE_SLASH = re.compile(r"\b(\d{2})/(\d{2})/(\d{4})\b")
@@ -30,14 +43,20 @@ _DATE_SLASH = re.compile(r"\b(\d{2})/(\d{2})/(\d{4})\b")
 _TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\s*(AM|PM)?\b", re.IGNORECASE)
 
 # Amount: ₹1,234.56  or Rs. 1,234.56  or Rs 1234
-_AMOUNT_RE = re.compile(r"(?:₹|Rs\.?\s*)([0-9,]+(?:\.[0-9]{1,2})?)")
+_AMOUNT_RE=re.compile(r"(?:₹|Rs\.?)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)")
 
 # UPI reference number (12-digit numeric typical)
 _UPI_RE = re.compile(r"\b(\d{12})\b")
 
 # Direction keywords
-_SENT_RE = re.compile(r"\b(Paid to|Sent to|To)\b", re.IGNORECASE)
-_RECV_RE = re.compile(r"\bReceived from\b", re.IGNORECASE)
+_SENT_RE = re.compile(r"\b(?:Paid(?:\s+to)?|Sent(?:\s+to)?)\b",re.IGNORECASE)
+_RECV_RE = re.compile(r"\bReceived(?:\s+from)?\b", re.IGNORECASE)
+
+# Transaction ID Number (Alpha Numeric)
+_TRANSACTION_ID_RE=re.compile(r"Transaction\s+ID\s*[:\-]?\s*([A-Za-z0-9]+)")
+
+# Account Number 
+_ACCOUNT_NUMBER_RE=re.compile(r"\b\d{4}[Xx*]+\d{4}\b")
 
 _MONTH_MAP = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -48,7 +67,10 @@ _MONTH_MAP = {
 def _parse_date(text: str) -> datetime | None:
     m = _DATE_DMY.search(text)
     if m:
-        day, mon_str, year = int(m.group(1)), m.group(2).lower(), int(m.group(3))
+        if m.group(1):
+            day, mon_str, year = int(m.group(1)), m.group(2).lower(), int(m.group(3)) #DD MM YYYY
+        else:
+            mon_str,day,year =   m.group(4).lower(),int(m.group(5)),int(m.group(6))
         month = _MONTH_MAP.get(mon_str, 1)
         # Try to extract time from same line
         hour, minute = 0, 0
@@ -85,30 +107,40 @@ def _parse_amount(text: str) -> Decimal | None:
     except InvalidOperation:
         return None
 
+def _extra_merchant(text:str)->tuple[str]:
+    cleaned=re.sub(r"\b(paid by|paid to|paid|received|received from|Credited to|from)\b","",text,flags=re.IGNORECASE)
 
-def _extract_merchant(text: str) -> tuple[str, str]:
-    """Return (merchant_name, merchant_sub) from a transaction block."""
-    # Strip direction keywords
-    cleaned = re.sub(r"\b(Paid to|Sent to|Received from|To|From)\b", "", text, flags=re.IGNORECASE)
-    # Strip bank/metadata noise before extracting merchant
-    cleaned = re.sub(r"\bTransaction\s+ID\b.*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\bPaid\s+by\b.*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\bSelf\s+transfer\b.*", "", cleaned, flags=re.IGNORECASE)
-    # Strip date, amount, UPI ref, time
-    cleaned = _DATE_DMY.sub("", cleaned)
-    cleaned = _DATE_SLASH.sub("", cleaned)
-    cleaned = _AMOUNT_RE.sub("", cleaned)
-    cleaned = _UPI_RE.sub("", cleaned)
-    cleaned = _TIME_RE.sub("", cleaned)
-    # Remove common noise tokens
-    cleaned = re.sub(r"\b(UPI|IMPS|NEFT|Debit|Credit|A/c|AC)\b", "", cleaned, flags=re.IGNORECASE)
-    parts = [p.strip() for p in re.split(r"[|\n\-–]", cleaned) if p.strip()]
-    merchant_name = parts[0] if parts else "Unknown"
-    merchant_sub = parts[1] if len(parts) > 1 else ""
-    # Trim overly long strings
-    merchant_name = merchant_name[:100].strip(" -:")
-    merchant_sub = merchant_sub[:150].strip(" -:")
-    return merchant_name, merchant_sub
+    cleaned=_DATE_DMY.sub("",cleaned)
+
+    cleaned=_TIME_RE.sub("",cleaned)
+
+    cleaned=_AMOUNT_RE.sub("",cleaned)
+
+    cleaned=_UPI_RE.sub("",cleaned)
+
+    cleaned=_TRANSACTION_ID_RE.sub("",cleaned)
+
+    cleaned=_ACCOUNT_NUMBER_RE.sub("",cleaned)
+
+    cleaned=re.sub(r"\b(credit|debit)\b","",cleaned,flags=re.IGNORECASE)
+
+    cleaned=re.sub(r"\b(?:Transaction(?:\s+Details|\s+ID)?|Date|Time|Type|Merchant|UPI\s+Ref|Amount|Status)\b","",cleaned,flags=re.IGNORECASE)
+    cleaned=re.sub(r"UTR\s+No\.?\s*\s*","",cleaned,flags=re.IGNORECASE)
+    cleaned=re.sub(r"\(₹\)", "", cleaned)
+
+
+    parts=[p.strip() for p in re.split(r"[|\n\-–]",cleaned) if p.strip()]
+
+    merchant_name=parts[0] if parts else "Unknown"
+
+
+    merchant_sub=parts[1] if len(parts) > 1 else ""
+
+    merchant_name = merchant_name[:100].strip(" -:") 
+
+    merchant_sub = merchant_sub[:150].strip(" -:") 
+    
+    return merchant_name , merchant_sub
 
 
 def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
@@ -122,7 +154,9 @@ def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
     try:
         for page in pdf:
             textpage = page.get_textpage()
-            full_text += textpage.get_text_range() + "\n"
+            text = textpage.get_text_range()
+            text=re.sub(r"Page\s+\d+\s+of\s+\d+.*","",text,flags=re.IGNORECASE|re.DOTALL)
+            full_text += text + "\n"
             textpage.close()
     finally:
         pdf.close()
@@ -145,17 +179,21 @@ def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
     if current:
         blocks.append(current)
 
+
     seen_upis: set[str] = set()
 
     for block in blocks:
         combined = " ".join(block)
+
         dt = _parse_date(combined)
         if not dt:
-            continue
+                continue
+        
         amount = _parse_amount(combined)
+
         if not amount:
             continue
-
+      
         is_sent = True  # default: outflow
         if _SENT_RE.search(combined):
             is_sent = True
@@ -171,7 +209,12 @@ def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
         if upi_ref:
             seen_upis.add(upi_ref)
 
-        merchant_name, merchant_sub = _extract_merchant(combined)
+        
+
+        merchant_name, merchant_sub = _extra_merchant(combined)
+
+    
+
 
         transactions.append(
             ParsedTransaction(
@@ -184,5 +227,5 @@ def parse_pdf(pdf_bytes: bytes) -> list[ParsedTransaction]:
                 raw_text=combined[:500],
             )
         )
-
+    
     return transactions

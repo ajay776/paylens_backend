@@ -7,14 +7,14 @@ from alembic import context
 
 # Import all models so Alembic can detect them
 from app.core.database import Base  # noqa: F401
-import app.models.user  # noqa: F401
+import app.models.user  # noqa: F401]q
 import app.models.transaction  # noqa: F401
 import app.models.pdf_import  # noqa: F401
 
 from app.core.config import settings
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.database_url)
+config.set_main_option("sqlalchemy.url", settings.database_url.replace("%","%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

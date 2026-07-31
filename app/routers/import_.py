@@ -68,10 +68,24 @@ async def _process_pdf(
 
         # Single batch Groq categorization
         merchant_names = [t.merchant_name for t in new_txns]
-        categories = categorize_merchants(merchant_names)
+        BATCH_SIZE=10
+        all_categories=[]
+        for i in range(0,len(merchant_names),BATCH_SIZE):
+
+            batch=merchant_names[i:i+BATCH_SIZE]
+
+            unique_merchant=list(dict.fromkeys(batch))
+
+            categories=categorize_merchants(unique_merchant)
+
+            mapping=dict(zip(unique_merchant,categories))
+
+            batch_category=[mapping[name] for name in batch]
+
+            all_categories.extend(batch_category)
 
         txn_records = []
-        for p, cat_str in zip(new_txns, categories):
+        for p, cat_str in zip(new_txns, all_categories):
             cat = CategoryEnum(cat_str) if cat_str in {c.value for c in CategoryEnum} else CategoryEnum.others
             txn_records.append(
                 Transaction(

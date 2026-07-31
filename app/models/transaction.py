@@ -13,7 +13,11 @@ class CategoryEnum(str, enum.Enum):
     shopping = "shopping"
     recharge = "recharge"
     travel = "travel"
+    salary="salary"
     transfer = "transfer"
+    grocery="grocery"
+    medical="medical"
+    fuel="fuel"
     bills = "bills"
     others = "others"
 

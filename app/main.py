@@ -3,6 +3,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.core.config import settings
 from app.routers import auth, import_, transactions, analytics, ai
+from fastapi.templating import Jinja2Templates
+
+templates = Jinja2Templates(directory="frontend")
 
 app = FastAPI(
     title=settings.app_name,
@@ -10,6 +13,15 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url="/redoc",
 )
+
+@app.get("/")
+def home(request: Request):
+    return templates.TemplateResponse(
+        "google_login.html",
+        {"request": request},
+    )
+
+
 
 app.add_middleware(
     CORSMiddleware,
