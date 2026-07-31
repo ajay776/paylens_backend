@@ -69,3 +69,7 @@ logs/
 *.png
 *.jpg
 *.jpeg
+
+# Frontend and Utility files 
+frontend/
+utils.py
